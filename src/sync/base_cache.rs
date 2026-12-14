@@ -29,7 +29,6 @@ use std::{
     borrow::Borrow,
     collections::hash_map::RandomState,
     hash::{BuildHasher, Hash},
-    ptr::NonNull,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, RwLock,
@@ -439,17 +438,11 @@ impl EntrySizeAndFrequency {
     }
 }
 
-// Access-Order Queue Node
-type AoqNode<K> = NonNull<DeqNode<KeyHashDate<K>>>;
-
 enum AdmissionResult<K> {
     Admitted {
-        victim_nodes: SmallVec<[AoqNode<K>; 8]>,
-        skipped_nodes: SmallVec<[AoqNode<K>; 4]>,
+        victim_keys: SmallVec<[KeyHash<K>; 8]>,
     },
-    Rejected {
-        skipped_nodes: SmallVec<[AoqNode<K>; 4]>,
-    },
+    Rejected,
 }
 
 type CacheStore<K, V, S> = dashmap::DashMap<Arc<K>, TrioArc<ValueEntry<K, V>>, S>;
@@ -849,47 +842,44 @@ where
             }
         }
 
-        let skipped_nodes;
         let mut candidate = EntrySizeAndFrequency::new(new_weight);
         candidate.add_frequency(freq, kh.hash);
 
         // Try to admit the candidate.
         match Self::admit(&candidate, &self.cache, deqs, freq) {
-            AdmissionResult::Admitted {
-                victim_nodes,
-                skipped_nodes: mut skipped,
-            } => {
+            AdmissionResult::Admitted { victim_keys } => {
                 // Try to remove the victims from the cache (hash map).
-                for victim in victim_nodes {
-                    if let Some((_vic_key, vic_entry)) =
-                        self.cache.remove(unsafe { victim.as_ref().element.key() })
-                    {
+                //
+                // NOTE: Do not keep pointers to the victim nodes here. Removing a
+                // victim unlinks and drops the deque node of its current entry,
+                // which can be another node in the victim list when the deque has
+                // more than one node for the same key.
+                for victim in victim_keys {
+                    let vic_key = victim.key;
+                    let vic_hash = victim.hash;
+
+                    if let Some((_vic_key, vic_entry)) = self.cache.remove(&vic_key) {
                         // And then remove the victim from the deques.
                         Self::handle_remove(deqs, vic_entry, counters);
                     } else {
-                        // Could not remove the victim from the cache. Skip this
-                        // victim node as its ValueEntry might have been
-                        // invalidated. Add it to the skipped nodes.
-                        skipped.push(victim);
+                        // Could not remove the victim from the cache. Skip it as its
+                        // ValueEntry might have been invalidated.
+                        if let Some(node) = deqs.probation.peek_front() {
+                            if node.element.key() == &vic_key && node.element.hash() == vic_hash {
+                                deqs.probation.move_front_to_back();
+                            }
+                        }
                     }
                 }
-                skipped_nodes = skipped;
 
                 // Add the candidate to the deques.
                 self.handle_admit(kh, &entry, new_weight, deqs, counters);
             }
-            AdmissionResult::Rejected { skipped_nodes: s } => {
-                skipped_nodes = s;
+            AdmissionResult::Rejected => {
                 // Remove the candidate from the cache (hash map).
                 self.cache.remove(&Arc::clone(&kh.key));
             }
         };
-
-        // Move the skipped nodes to the back of the deque. We do not unlink (drop)
-        // them because ValueEntries in the write op queue should be pointing them.
-        for node in skipped_nodes {
-            unsafe { deqs.probation.move_to_back(node) };
-        }
     }
 
     /// Performs size-aware admission explained in the paper:
@@ -913,18 +903,19 @@ where
     fn admit(
         candidate: &EntrySizeAndFrequency,
         cache: &CacheStore<K, V, S>,
-        deqs: &Deques<K>,
+        deqs: &mut Deques<K>,
         freq: &FrequencySketch,
     ) -> AdmissionResult<K> {
         const MAX_CONSECUTIVE_RETRIES: usize = 5;
         let mut retries = 0;
 
         let mut victims = EntrySizeAndFrequency::default();
-        let mut victim_nodes = SmallVec::default();
-        let mut skipped_nodes = SmallVec::default();
+        let mut victim_keys = SmallVec::default();
+
+        let deq = &mut deqs.probation;
 
         // Get first potential victim at the LRU position.
-        let mut next_victim = deqs.probation.peek_front_ptr();
+        let mut next_victim = deq.peek_front_ptr();
 
         // Aggregate potential victims.
         while victims.policy_weight < candidate.policy_weight {
@@ -933,25 +924,30 @@ where
             }
             if let Some(victim) = next_victim.take() {
                 next_victim = DeqNode::next_node_ptr(victim);
-                let vic_elem = &unsafe { victim.as_ref() }.element;
 
-                if let Some(vic_entry) = cache.get(vic_elem.key()) {
+                let vic_elem = &unsafe { victim.as_ref() }.element;
+                let key = vic_elem.key();
+                let hash = vic_elem.hash();
+
+                if let Some(vic_entry) = cache.get(key) {
                     victims.add_policy_weight(vic_entry.policy_weight());
-                    victims.add_frequency(freq, vic_elem.hash());
-                    victim_nodes.push(victim);
+                    victims.add_frequency(freq, hash);
+                    victim_keys.push(KeyHash::new(Arc::clone(key), hash));
                     retries = 0;
                 } else {
                     // Could not get the victim from the cache (hash map). Skip this node
-                    // as its ValueEntry might have been invalidated.
-                    skipped_nodes.push(victim);
-
+                    // as its ValueEntry might have been invalidated. We do not unlink
+                    // (drop) it because ValueEntries in the write op queue might be
+                    // pointing it.
+                    unsafe { deq.move_to_back(victim) };
                     retries += 1;
-                    if retries > MAX_CONSECUTIVE_RETRIES {
-                        break;
-                    }
                 }
             } else {
                 // No more potential victims.
+                break;
+            }
+
+            if retries > MAX_CONSECUTIVE_RETRIES {
                 break;
             }
         }
@@ -962,12 +958,9 @@ where
         // See Caffeine's implementation.
 
         if victims.policy_weight >= candidate.policy_weight && candidate.freq > victims.freq {
-            AdmissionResult::Admitted {
-                victim_nodes,
-                skipped_nodes,
-            }
+            AdmissionResult::Admitted { victim_keys }
         } else {
-            AdmissionResult::Rejected { skipped_nodes }
+            AdmissionResult::Rejected
         }
     }
 

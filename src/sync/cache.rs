@@ -789,6 +789,36 @@ mod tests {
         assert_eq!(cache.weighted_size(), 25);
     }
 
+    // https://github.com/moka-rs/mini-moka/issues/53
+    #[test]
+    fn size_aware_eviction_with_stale_deque_node() {
+        let cache = Cache::builder()
+            .max_capacity(3)
+            .weigher(|k: &u32, _v: &()| k % 2 + 1)
+            .build();
+
+        // This sequence leaves two access-order deque nodes for key 4 in the
+        // probation deque, and both of them are picked as victims for a later
+        // candidate. Removing the first victim must not drop the node of the
+        // second victim before it is read.
+        cache.insert(4, ());
+        cache.insert(7, ());
+        cache.get(&3);
+        cache.insert(3, ());
+        cache.insert(4, ());
+        cache.get(&6);
+        cache.get(&6);
+        cache.insert(6, ());
+        cache.get(&1);
+        cache.insert(4, ());
+        cache.insert(6, ());
+        cache.insert(1, ());
+        cache.get(&9);
+        cache.sync();
+
+        assert!(cache.weighted_size() <= 3);
+    }
+
     #[test]
     fn basic_multi_threads() {
         let num_threads = 4;
