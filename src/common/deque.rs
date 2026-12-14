@@ -182,27 +182,32 @@ impl<T> Deque<T> {
             self.advance_cursor();
         }
 
-        let node = node.as_mut(); // this one is ours now, we can create an &mut.
+        // Extract the prev and next pointers before we start modifying the node
+        let (prev, next) = {
+            let node_ref = node.as_ref();
+            (node_ref.prev, node_ref.next)
+        };
 
         // Not creating new mutable (unique!) references overlapping `element`.
-        match node.prev {
-            Some(prev) if node.next.is_some() => (*prev.as_ptr()).next = node.next,
+        match prev {
+            Some(prev_node) if next.is_some() => (*prev_node.as_ptr()).next = next,
             Some(..) => (),
             // This node is the head node.
-            None => self.head = node.next,
+            None => self.head = next,
         };
 
         // This node is not the tail node.
-        if let Some(next) = node.next.take() {
-            (*next.as_ptr()).prev = node.prev;
+        if let Some(next_node) = next {
+            (*next_node.as_ptr()).prev = prev;
 
-            let mut node = NonNull::from(node);
+            // Update the node's pointers directly without creating conflicting references
+            let node_mut = node.as_mut();
+            node_mut.prev = self.tail;
+            node_mut.next = None;
+
             match self.tail {
                 // Not creating new mutable (unique!) references overlapping `element`.
-                Some(tail) => {
-                    node.as_mut().prev = Some(tail);
-                    (*tail.as_ptr()).next = Some(node)
-                }
+                Some(tail) => (*tail.as_ptr()).next = Some(node),
                 None => unreachable!(),
             }
             self.tail = Some(node);
@@ -739,6 +744,33 @@ mod tests {
 
         let node1b = deque.peek_front().unwrap();
         assert_eq!(node1b.element, "a".to_string());
+    }
+
+    // https://github.com/moka-rs/mini-moka/issues/56
+    #[test]
+    fn move_to_back_then_read_through_original_ptr() {
+        let mut deque: Deque<String> = Deque::new(MainProbation);
+
+        let node1_ptr = deque.push_back(Box::new(DeqNode::new("a".into())));
+        let node2_ptr = deque.push_back(Box::new(DeqNode::new("b".into())));
+        let _ = deque.push_back(Box::new(DeqNode::new("c".into())));
+        // "a" -> "b" -> "c"
+
+        unsafe { deque.move_to_back(node1_ptr) };
+        // "b" -> "c" -> "a"
+
+        // Read the node through the pointer returned by `push_back`, as the
+        // caches do.
+        assert_eq!(unsafe { node1_ptr.as_ref() }.element, "a".to_string());
+
+        // This writes `next` of the tail node ("a").
+        unsafe { deque.move_to_back(node2_ptr) };
+        // "c" -> "a" -> "b"
+
+        assert_eq!(deque.peek_front().unwrap().element, "c".to_string());
+        assert_eq!(deque.peek_back().unwrap().element, "b".to_string());
+        let node1_next = DeqNode::next_node_ptr(node1_ptr).unwrap();
+        assert_eq!(unsafe { node1_next.as_ref() }.element, "b".to_string());
     }
 
     #[test]
